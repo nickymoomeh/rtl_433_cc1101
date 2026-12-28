@@ -1,0 +1,1059 @@
+#!/usr/bin/env python3
+"""Receive-only CC1101 bridge for the Cardputer Zero and Debian rtl_433."""
+# SPDX-License-Identifier: GPL-2.0-or-later
+import argparse
+from collections import deque
+from copy import copy
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import random
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+
+VERSION = "0.4.0"
+DEFAULT_FREQ = 433_920_000
+XTAL_HZ = 26_000_000
+IQ_RATE = 1_000_000
+IQ_BLOCK_BYTES = 16 * 32 * 512  # rtl_433 25.02 file-input fread size
+IQ_GUARD_SAMPLES = 20_000
+IQ_CYCLE = 25  # exactly 40 kHz at 1 MS/s
+IQ_SILENCE = bytes((128, 128))
+FREQ = {0x0D: 0x10, 0x0E: 0xB0, 0x0F: 0x71}
+OOK = {
+    0x00: 0x2F, 0x02: 0x0D, 0x03: 0x07, 0x04: 0xD3, 0x05: 0x91,
+    0x06: 0x00, 0x07: 0x04, 0x08: 0x32, 0x09: 0, 0x0A: 0,
+    0x0B: 0x06, 0x0C: 0, **FREQ, 0x10: 0x67, 0x11: 0x32,
+    0x12: 0x30, 0x13: 0, 0x14: 0, 0x15: 0x47, 0x16: 0x07,
+    0x17: 0x30, 0x18: 0x18, 0x19: 0x18, 0x1A: 0x1C, 0x1B: 0xC7,
+    0x1C: 0x01, 0x1D: 0x40, 0x21: 0xB6, 0x22: 0x11, 0x23: 0xE9,
+    0x24: 0x2A, 0x25: 0, 0x26: 0x1F, 0x29: 0x59, 0x2C: 0x81,
+    0x2D: 0x35, 0x2E: 0x09,
+}
+FSK = {
+    0x00: 0x2F, 0x02: 0x06, 0x03: 0x07, 0x04: 0x2D, 0x05: 0xD4,
+    0x06: 0x09, 0x07: 0x04, 0x08: 0, 0x09: 0, 0x0A: 0,
+    0x0B: 0x06, 0x0C: 0, **FREQ, 0x10: 0x69, 0x11: 0x5C,
+    0x12: 0x02, 0x13: 0x22, 0x14: 0xF8, 0x15: 0x45, 0x16: 0x07,
+    0x17: 0x30, 0x18: 0x18, 0x19: 0x16, 0x1A: 0x6C, 0x1B: 0x43,
+    0x1C: 0x40, 0x1D: 0x91, 0x21: 0x56, 0x22: 0x10, 0x23: 0xE9,
+    0x24: 0x2A, 0x25: 0, 0x26: 0x1F, 0x29: 0x59, 0x2C: 0x81,
+    0x2D: 0x35, 0x2E: 0x09,
+}
+
+
+# RSSI monitor: use continuous asynchronous RX, 270.8 kHz nominal
+# channel bandwidth (MDMCFG4=0x69), no packet sync or FIFO framing.
+RSSI = {**FSK, 0x02: 0x0D, 0x06: 0, 0x08: 0x32, 0x12: 0}
+
+def closest_register(target, candidates):
+    return min(candidates, key=lambda item: abs(item[0] - target))
+
+
+def fsk_profile(args):
+    """Derive modem fields from the requested rate, RX bandwidth and deviation."""
+    config = dict(RSSI)
+    if args.fsk_rate is not None:
+        _, e, m = closest_register(args.fsk_rate,
+            ((XTAL_HZ * (256 + m) * 2**e / 2**28, e, m)
+             for e in range(16) for m in range(256)))
+        config[0x10] = (config[0x10] & 0xF0) | e
+        config[0x11] = m
+    if args.fsk_bandwidth is not None:
+        _, e, m = closest_register(args.fsk_bandwidth,
+            ((XTAL_HZ / (8 * (4 + m) * 2**e), e, m)
+             for e in range(4) for m in range(4)))
+        config[0x10] = (config[0x10] & 0x0F) | (e << 6) | (m << 4)
+    if args.fsk_deviation is not None:
+        _, e, m = closest_register(args.fsk_deviation,
+            ((XTAL_HZ * (8 + m) * 2**e / 2**17, e, m)
+             for e in range(8) for m in range(8)))
+        config[0x15] = (e << 4) | m
+    return config
+
+
+def profile_values(config):
+    rate = XTAL_HZ * (256 + config[0x11]) * 2**(config[0x10] & 15) / 2**28
+    bw = XTAL_HZ / (8 * (4 + ((config[0x10] >> 4) & 3)) * 2**(config[0x10] >> 6))
+    dev = XTAL_HZ * (8 + (config[0x15] & 7)) * 2**((config[0x15] >> 4) & 7) / 2**17
+    return rate, bw, dev
+
+
+def rf_switches(freq):
+    """RF_SW0 / RF_SW1 according to the M5Stack Cap CC1101 truth table."""
+    if 300_000_000 <= freq <= 348_000_000:
+        return 0, 1
+    if 387_000_000 <= freq <= 464_000_000:
+        return 1, 0
+    if 779_000_000 <= freq <= 928_000_000:
+        return 1, 1
+    raise ValueError("Frequency outside CC1101 bands (300–348, 387–464, 779–928 MHz)")
+
+
+def parse_frequency(value):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(hz|k(?:hz)?|m(?:hz)?)?", value.strip(), re.I)
+    if not match or len(value) > 24:
+        raise argparse.ArgumentTypeError("Use e.g. 868.3M or 868300000")
+    scale = {"hz": 1, "k": 1000, "khz": 1000, "m": 1000000, "mhz": 1000000}
+    try:
+        hz = Decimal(match.group(1)) * scale[match.group(2).lower() if match.group(2) else "hz"]
+        if hz != hz.to_integral_value():
+            raise ValueError("Frequency must be a whole number of Hz")
+        result = int(hz)
+        rf_switches(result)
+        return result
+    except (InvalidOperation, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def frequency_registers(freq):
+    rf_switches(freq)
+    word = (freq * 65536 + XTAL_HZ // 2) // XTAL_HZ
+    return {0x0D: (word >> 16) & 255, 0x0E: (word >> 8) & 255, 0x0F: word & 255}
+
+
+def tuned_config(config, freq):
+    _, sw1 = rf_switches(freq)
+    # IOCFG2/GDO2 drives the second RF switch: constant zero, optionally inverted.
+    # Keep the original 433 MHz calibration setup; on other bands enable
+    # VCO selection calibration as well as the existing IDLE->RX calibration.
+    # This is a provisional multi-band profile, not a SmartRF-optimized one.
+    result = {**config, **frequency_registers(freq), 0x00: 0x2F | (0x40 if sw1 else 0)}
+    if not 387_000_000 <= freq <= 464_000_000:
+        result[0x2E] = 0x0B
+    return result
+
+
+def pinctrl_sw0():
+    result = subprocess.run(["pinctrl", "get", "14"], capture_output=True, text=True, check=True)
+    match = re.search(r"^\s*14:\s+op\b[^|]*\|\s*(hi|lo)\b", result.stdout, re.M)
+    if not match:
+        raise RuntimeError("GPIO14 is not configured as an output. See README for manual pinctrl setup.")
+    return int(match.group(1) == "hi")
+
+
+def set_sw0(level):
+    subprocess.run(["pinctrl", "set", "14", "op", "dh" if level else "dl"], check=True)
+
+
+def pin_modes():
+    result = subprocess.run(["pinctrl", "get", "14-15"], capture_output=True, text=True, check=True)
+    modes = {}
+    for match in re.finditer(r"^\s*(14|15):\s+(ip|op|a[0-5])\b[^|]*\|\s*(hi|lo)\b", result.stdout, re.M):
+        modes[int(match.group(1))] = (match.group(2), match.group(3))
+    if len(modes) != 2:
+        raise RuntimeError("Unable to verify GPIO14/15 state; refusing automatic pin changes")
+    return modes
+
+
+def pin_consumers():
+    import gpiod
+    with gpiod.Chip("/dev/gpiochip0") as chip:
+        result = {}
+        for pin in (14, 15):
+            info = chip.get_line_info(pin)
+            if info.used:
+                result[pin] = info.consumer or "unknown consumer"
+        return result
+
+
+def uart_is_in_use():
+    # The observed Cardputer Zero boot configuration is a5 (TXD1/RXD1,
+    # the mini UART /dev/ttyS0). Never automatically override its console.
+    cmdline = Path("/proc/cmdline").read_text()
+    for arg in cmdline.split():
+        if arg.startswith("console="):
+            dev = arg.split("=", 1)[1].split(",", 1)[0]
+            if dev == "ttyS0" or dev.startswith("serial"):
+                return True
+    if Path("/proc/consoles").exists() and any(
+        line.split() and line.split()[0] == "ttyS0"
+        for line in Path("/proc/consoles").read_text().splitlines()
+    ):
+        return True
+    if Path("/dev/ttyS0").exists():
+        if not shutil.which("fuser"):
+            raise RuntimeError("Cannot verify UART use without fuser; install psmisc or configure the pins manually")
+        result = subprocess.run(["fuser", "-s", "/dev/ttyS0"])
+        if result.returncode == 0:
+            return True
+        if result.returncode != 1:
+            raise RuntimeError("Unable to verify UART use; configure pins manually")
+    return False
+
+
+class PinSetup:
+    """Prepare only the known Cardputer Zero GPIO/UART modes and restore on exit."""
+    def __init__(self):
+        self.changed = {}
+        self.original = {}
+        self.request = None
+    def prepare(self, automatic=True):
+        modes = pin_modes()
+        used = pin_consumers()
+        if used:
+            raise RuntimeError(f"GPIO lines are in use: {used}")
+        if modes[14][0] == "op" and modes[15][0] == "ip":
+            self.original = modes
+            return
+        if not automatic:
+            raise RuntimeError("GPIO14/15 are not prepared; see README")
+        if modes[14][0] not in ("ip", "op", "a5") or modes[15][0] not in ("ip", "a5"):
+            raise RuntimeError("Unexpected pin functions; refusing automatic changes")
+        if any(mode == "a5" for mode, level in modes.values()) and uart_is_in_use():
+            raise RuntimeError("GPIO14/15 UART appears to be in use; refusing automatic pin changes")
+        self.original = modes
+        log("Preparing Cardputer Zero GPIO15 input and GPIO14 RF switch")
+        for pin, desired in ((15, "ip"), (14, "op")):
+            if modes[pin][0] == desired:
+                continue
+            self.changed[pin] = modes[pin]
+            cmd = ["pinctrl", "set", str(pin), desired]
+            if desired == "op":
+                cmd.append("dh")
+            subprocess.run(cmd, check=True)
+        new = pin_modes()
+        if new[14][0] != "op" or new[15][0] != "ip":
+            raise RuntimeError("Automatic GPIO preparation failed readback")
+    def reserve(self, edges):
+        import gpiod
+        from gpiod.line import Direction, Edge, Clock, Value
+        initial = Value.ACTIVE if pinctrl_sw0() else Value.INACTIVE
+        data = gpiod.LineSettings(direction=Direction.INPUT,
+                    edge_detection=Edge.BOTH if edges else Edge.NONE,
+                    event_clock=Clock.MONOTONIC)
+        self.request = gpiod.request_lines(
+            "/dev/gpiochip0", consumer="rtl433-cc1101",
+            config={
+                14: gpiod.LineSettings(direction=Direction.OUTPUT, output_value=initial),
+                15: data,
+            },
+            event_buffer_size=8192 if edges else 0)
+        log("GPIO14 and GPIO15 reserved")
+    def read_sw0(self):
+        from gpiod.line import Value
+        return int(self.request.get_value(14) == Value.ACTIVE)
+    def write_sw0(self, level):
+        from gpiod.line import Value
+        self.request.set_value(14, Value.ACTIVE if level else Value.INACTIVE)
+    def restore(self):
+        reserved = self.request is not None
+        if reserved:
+            self.request.release()
+            self.request = None
+            log("GPIO14 and GPIO15 released")
+        restore = self.original if reserved else self.changed
+        if not restore:
+            return
+        current = pin_modes()
+        used = pin_consumers()
+        for pin, (mode, level) in reversed(tuple(restore.items())):
+            expected = "op" if pin == 14 else "ip"
+            # A kernel release can either retain the direction or return it to
+            # input. If another owner or unexpected mux appeared, leave it alone.
+            if pin in used or current[pin][0] not in (expected, "ip", mode):
+                log(f"Warning: GPIO{pin} changed or became busy; not overriding it")
+                continue
+            if current[pin][0] == mode and (mode != "op" or current[pin][1] == level):
+                continue
+            cmd = ["pinctrl", "set", str(pin), mode]
+            if mode == "op":
+                cmd.append("dh" if level == "hi" else "dl")
+            subprocess.run(cmd, check=True)
+        self.original.clear()
+        self.changed.clear()
+        log("Restored previous pin functions")
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class Radio:
+    def __init__(self, pins):
+        import spidev
+        self.pins = pins
+        self.spi = spidev.SpiDev()
+        self.saved = {}
+        self.saved_sw0 = None
+        self.spi.open(0, 1)
+        self.spi.max_speed_hz = 500_000
+        self.spi.mode = 0
+
+    def read(self, reg):
+        return self.spi.xfer2([reg | 0x80, 0])[1]
+
+    def status(self, reg):
+        return self.spi.xfer2([reg | 0xC0, 0])[1]
+
+    def write(self, reg, value):
+        self.spi.xfer2([reg, value])
+
+    def strobe(self, command):
+        self.spi.xfer2([command])
+
+    def state(self):
+        return self.status(0x35) & 0x1F
+
+    def idle(self):
+        self.strobe(0x36)
+        deadline = time.monotonic() + 0.1
+        while self.state() != 1:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("CC1101 did not enter IDLE")
+            time.sleep(0.001)
+
+    def restart(self):
+        self.idle()
+        self.strobe(0x3A)  # flush RX FIFO only
+        self.strobe(0x34)  # enter RX, never TX
+
+    def setup(self, config, freq=DEFAULT_FREQ):
+        part, version = self.status(0x30), self.status(0x31)
+        if part != 0 or version in (0, 0xFF):
+            raise RuntimeError(f"No expected CC1101: PARTNUM={part:#04x}, VERSION={version:#04x}")
+        log(f"CC1101 PARTNUM={part:#04x}, VERSION={version:#04x}")
+        self.saved_sw0 = self.pins.read_sw0()
+        self.apply(config, freq, verbose=True)
+
+    def apply(self, config, freq=DEFAULT_FREQ, verbose=False):
+        """Change profile in IDLE without losing the original register snapshot."""
+        config = tuned_config(config, freq)
+        sw0, sw1 = rf_switches(freq)
+        self.idle()
+        for reg in config:
+            if reg not in self.saved:
+                self.saved[reg] = self.read(reg)
+        if self.pins.read_sw0() != sw0:
+            self.pins.write_sw0(sw0)
+        if self.pins.read_sw0() != sw0:
+            raise RuntimeError("GPIO14 RF-switch readback failed")
+        if verbose:
+            log(f"Frequency: {freq / 1e6:.6f} MHz; RF_SW0={sw0}, RF_SW1={sw1}")
+        for reg, value in config.items():
+            self.write(reg, value)
+        for reg, value in config.items():
+            if self.read(reg) != value:
+                raise RuntimeError(f"CC1101 register {reg:#04x} failed readback")
+        self.restart()
+        time.sleep(0.05 if verbose else 0.008)
+        state = self.state()
+        if verbose:
+            log(f"MARCSTATE: 0x{state:02X}")
+        if state != 0x0D and not (state == 1 and config[0x08] == 0):
+            raise RuntimeError("Radio did not reach RX/packet-complete IDLE")
+
+    def close(self):
+        try:
+            if self.saved:
+                self.idle()
+                self.strobe(0x3A)
+                for reg, value in self.saved.items():
+                    self.write(reg, value)
+        finally:
+            try:
+                if self.saved_sw0 is not None and self.pins.read_sw0() != self.saved_sw0:
+                    self.pins.write_sw0(self.saved_sw0)
+            finally:
+                self.spi.close()
+
+
+class PulseGrouper:
+    """Kernel monotonic GPIO timestamps -> OOK microsecond pairs."""
+    def __init__(self, gap_us=10_000, max_pulses=1200):
+        self.gap = gap_us * 1000
+        self.max_pulses = max_pulses
+        self.reset()
+
+    def reset(self):
+        self.rise = self.fall = None
+        self.pairs = []
+        self.discard = False
+
+    def finish(self):
+        out = self.pairs if not self.discard else []
+        self.reset()
+        return out
+
+    def add(self, gap_ns):
+        pulse = (self.fall - self.rise) // 1000
+        gap = min(gap_ns // 1000, 100_000)
+        if pulse <= 0 or gap <= 0:
+            return
+        if len(self.pairs) >= self.max_pulses:
+            self.discard = True
+            self.pairs.clear()
+        if not self.discard:
+            self.pairs.append((pulse, gap))
+
+    def edge(self, t, rising):
+        out = []
+        if rising:
+            if self.rise is not None and self.fall is not None:
+                gap = t - self.fall
+                self.add(gap)
+                if gap >= self.gap:
+                    out = self.finish()
+            elif self.rise is not None:
+                # Incomplete pulse (e.g. missed transition).
+                self.reset()
+            self.rise, self.fall = t, None
+        elif self.rise is not None and self.fall is None:
+            self.fall = t
+        return out
+
+    def timeout(self, now):
+        if self.fall is not None and now - self.fall >= self.gap:
+            self.add(now - self.fall)
+            return self.finish()
+        if self.rise is not None and self.fall is None and now - self.rise > 1_000_000_000:
+            self.reset()
+        return []
+
+
+def block(pulses):
+    return ";ook pulses\n" + "".join(f"{p} {g}\n" for p, g in pulses) + ";end\n"
+
+
+def base_rtl():
+    return ["rtl_433", "-c", "/dev/null"]
+
+
+def rtl_decode_command(args):
+    source = "cu8:-" if args.mode == "fsk-pulse" else "ook:-"
+    cmd = ["stdbuf", "-oL", "-eL", *base_rtl(), "-r", source, "-f", str(args.frequency)]
+    if args.mode == "fsk-pulse":
+        cmd += ["-s", str(IQ_RATE)]
+    if not any(m.split(":")[0] == "time" for m in args.meta):
+        cmd += ["-M", "time:iso"]
+    for opt, vals in (("-R", args.protocol), ("-F", args.output or ["kv"]), ("-M", args.meta), ("-X", args.flex)):
+        for val in vals:
+            cmd += [opt, str(val)]
+    if args.analyze:
+        cmd += ["-A"]
+    return cmd
+
+
+def discard_pending_edges(request):
+    # Drop events acquired during retuning. A finite drain avoids hanging on
+    # a noisy carrier; reset each capture's sequence baseline at slot start.
+    for _ in range(20):
+        if not request.wait_edge_events(timeout=timedelta(0)):
+            break
+        request.read_edge_events(max_events=512)
+
+
+class OokCapture:
+    def __init__(self, args):
+        self.args = args
+        self.child = None
+        self.group = PulseGrouper(args.gap_us)
+        self.previous = None
+    def open(self):
+        self.child = subprocess.Popen(rtl_decode_command(self.args), stdin=subprocess.PIPE,
+                                      text=True, bufsize=1, start_new_session=True)
+    def reset(self):
+        self.group.reset()
+        self.previous = None
+    def busy(self):
+        # Give a current burst a small extension at the mixed-mode boundary.
+        return self.group.rise is not None or bool(self.group.pairs)
+    def step(self, radio, request):
+        from gpiod.edge_event import EdgeEvent
+        if self.child.poll() is not None:
+            raise RuntimeError(f"OOK rtl_433 exited with status {self.child.returncode}")
+        def emit(pairs):
+            if len(pairs) >= 3:
+                self.child.stdin.write(block(pairs))
+                self.child.stdin.flush()
+        if request.wait_edge_events(timeout=timedelta(milliseconds=20)):
+            for evt in request.read_edge_events(max_events=512):
+                seq = evt.line_seqno
+                if self.previous is not None and seq != self.previous + 1:
+                    self.group.reset()
+                    log("Warning: missed GPIO edges; discarding incomplete OOK burst")
+                self.previous = seq
+                emit(self.group.edge(evt.timestamp_ns,
+                                     evt.event_type == EdgeEvent.Type.RISING_EDGE))
+        else:
+            emit(self.group.timeout(time.monotonic_ns()))
+    def close(self):
+        if self.child is not None:
+            stop_decoder(self.child)
+            self.child = None
+
+
+def receive_ook(radio, args, stopped):
+    request = radio.pins.request
+    capture = OokCapture(args)
+    try:
+        radio.setup(OOK, args.frequency)
+        discard_pending_edges(request)
+        capture.open()
+        log(f"Listening: OOK {args.frequency / 1e6:g} MHz via GPIO15 (Ctrl+C to stop)")
+        while not stopped():
+            capture.step(radio, request)
+    finally:
+        capture.close()
+
+
+def fsk_pairs(edges):
+    """Translate edge timestamps to mark/space widths, preserving complete runs.
+
+    A leading partial space and the final unfinished run are omitted. The
+    carrier gate includes pre- and post-roll, so these are normally outside
+    the actual packet. No fictitious reset gap or symbol durations are added.
+    """
+    pairs = []
+    rise = fall = None
+    for t, high in edges:
+        if high:
+            if rise is not None and fall is not None:
+                mark = (fall - rise + 500) // 1000
+                space = (t - fall + 500) // 1000
+                if mark > 0 and space > 0:
+                    pairs.append((mark, space))
+            rise, fall = t, None
+        elif rise is not None and fall is None:
+            fall = t
+    # A complete final high run whose following low duration is unknown.
+    if rise is not None and fall is not None:
+        mark = (fall - rise + 500) // 1000
+        if mark > 0:
+            pairs.append((mark, 0))
+    return pairs
+
+
+def fsk_block(pairs, freq, deviation):
+    # The freq fields are nominal tone estimates from the configured profile,
+    # not measured spectral offsets. Used by rtl_433's pulse file reader.
+    return (f";fsk {len(pairs)} pulses\n"
+            f";freq1 {round(freq-deviation)}\n;freq2 {round(freq+deviation)}\n"
+            f";centerfreq {freq} Hz\n"
+            + "".join(f"{p} {g}\n" for p, g in pairs) + ";end\n")
+
+
+# Synthesized I/Q, not RF samples from the receiver. A 25-sample phase table
+# generates positive/negative 40 kHz tones efficiently at 1 MS/s.
+IQ_POINTS = tuple(bytes((round(128 + 80 * math.cos(2 * math.pi * i / IQ_CYCLE)),
+                         round(128 + 80 * math.sin(2 * math.pi * i / IQ_CYCLE))))
+                  for i in range(IQ_CYCLE))
+IQ_TABLE = {
+    (direction, phase): b"".join(IQ_POINTS[(phase + direction * k) % IQ_CYCLE]
+                                 for k in range(1, IQ_CYCLE + 1))
+    for direction in (-1, 1) for phase in range(IQ_CYCLE)
+}
+
+
+def fsk_iq(pairs, pad_block=True):
+    """Encode timestamp-derived FSK run lengths as software-only CU8 samples."""
+    out = bytearray(IQ_SILENCE * IQ_GUARD_SAMPLES)
+    phase = 0
+    total = 0
+    for mark, space in pairs:
+        for direction, n in ((1, mark), (-1, space)):
+            if n < 0 or n > 503_000:
+                raise ValueError("Invalid FSK pulse width")
+            total += n
+            if total > 503_000:
+                raise ValueError("FSK burst exceeds duration bound")
+            if n:
+                cycle = IQ_TABLE[(direction, phase)]
+                full, rest = divmod(n, IQ_CYCLE)
+                out.extend(cycle * full)
+                out.extend(cycle[:rest * 2])
+                phase = (phase + direction * n) % IQ_CYCLE
+    out.extend(IQ_SILENCE * IQ_GUARD_SAMPLES)
+    if pad_block:
+        # rtl_433 25.02 fread() blocks until a complete default-size block
+        # arrives; pad with synthetic silence so a lone packet is decoded live.
+        missing = (-len(out)) % IQ_BLOCK_BYTES
+        out.extend(IQ_SILENCE * (missing // 2))
+    return bytes(out)
+
+
+class FskBurst:
+    """Bounded RSSI-gated capture with pretrigger and short release hysteresis."""
+    def __init__(self, threshold, pre_us=3000, hang_us=2500):
+        self.threshold = threshold
+        self.pre_ns = pre_us * 1000
+        self.hang_ns = hang_us * 1000
+        self.history = deque(maxlen=1024)
+        self.active = None
+        self.start = self.last_loud = 0
+        self.peak = None
+        self.blocked = False
+        self.dropped = 0
+
+    def invalidate(self):
+        self.active = None
+        self.history.clear()
+        self.blocked = True
+        self.dropped += 1
+
+    def feed(self, edges, now, rssi):
+        if self.blocked:
+            if rssi < self.threshold - 3:
+                self.blocked = False
+            return None
+        if self.active is None:
+            self.history.extend(edges)
+            cutoff = now - self.pre_ns
+            while self.history and self.history[0][0] < cutoff:
+                self.history.popleft()
+            if rssi >= self.threshold:
+                self.active = list(self.history)
+                self.history.clear()
+                self.start = self.last_loud = now
+                self.peak = rssi
+            return None
+        self.active.extend(edges)
+        self.peak = max(self.peak, rssi)
+        if rssi >= self.threshold - 3:
+            self.last_loud = now
+        if len(self.active) > 2380 or now - self.start > 500_000_000:
+            self.invalidate()
+            return None
+        if now - self.last_loud >= self.hang_ns:
+            # The final idle period is used to delimit the burst, not as
+            # an FSK space. Keep 1 ms of post-roll for the tail of the data.
+            cutoff = self.last_loud + min(1_000_000, self.hang_ns)
+            data = [e for e in self.active if e[0] <= cutoff]
+            self.active = None
+            return data, self.peak
+        return None
+
+
+def stop_decoder(child):
+    try:
+        child.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+class FskCapture:
+    def __init__(self, args):
+        self.args = args
+        self.config = fsk_profile(args)
+        self.rate, self.bandwidth, self.deviation = profile_values(self.config)
+        self.gate = FskBurst(args.fsk_threshold)
+        self.previous = None
+        self.child = self.dump = self.iq_dump = None
+        self.count = self.missed = self.slot_discarded = 0
+        self.last_stats = time.monotonic()
+        self.max_rssi = -150.0
+    def open(self):
+        if self.args.pulse_file:
+            self.dump = open(self.args.pulse_file, "x", encoding="ascii")
+        if self.args.iq_file:
+            self.iq_dump = open(self.args.iq_file, "xb")
+        self.child = subprocess.Popen(rtl_decode_command(self.args), stdin=subprocess.PIPE,
+                                      start_new_session=True)
+    def describe(self):
+        log(f"Listening: experimental 2-FSK pulses at {self.args.frequency / 1e6:g} MHz "
+            f"({self.rate:.0f} bps, {self.bandwidth/1000:.1f} kHz BW, deviation {self.deviation/1000:.1f} kHz)")
+        log("Decoder input: reconstructed CU8 I/Q (synthetic, not measured RF samples)")
+        log(f"Signal gate: {self.args.fsk_threshold:g} dBm; polarity "
+            f"{'inverted' if self.args.invert_fsk else 'normal'}")
+    def busy(self):
+        return self.gate.active is not None
+    def reset(self):
+        # An incomplete burst can cross the time-sharing boundary. Never
+        # concatenate it with a later radio profile.
+        if self.gate.active is not None:
+            self.slot_discarded += 1
+        dropped = self.gate.dropped
+        self.gate = FskBurst(self.args.fsk_threshold)
+        self.gate.dropped = dropped
+        self.previous = None
+    def step(self, radio, request):
+        from gpiod.edge_event import EdgeEvent
+        if self.child.poll() is not None:
+            raise RuntimeError(f"FSK rtl_433 exited with status {self.child.returncode}")
+        edges = []
+        lost = False
+        for _ in range(4):
+            if not request.wait_edge_events(timeout=timedelta(0)):
+                break
+            batch = request.read_edge_events(max_events=512)
+            for evt in batch:
+                seq = evt.line_seqno
+                if self.previous is not None and seq != self.previous + 1:
+                    lost = True
+                self.previous = seq
+                is_high = evt.event_type == EdgeEvent.Type.RISING_EDGE
+                edges.append((evt.timestamp_ns, is_high != self.args.invert_fsk))
+            if len(batch) < 512:
+                break
+        rssi = rssi_dbm(radio.status(0x34))
+        now = time.monotonic_ns()
+        self.max_rssi = max(self.max_rssi, rssi)
+        if lost:
+            self.missed += 1
+            self.gate.invalidate()
+            edges = []
+        result = self.gate.feed(edges, now, rssi)
+        if result is not None:
+            data, peak = result
+            pairs = fsk_pairs(data)
+            if len(pairs) >= 6:
+                if self.dump is not None:
+                    self.dump.write(fsk_block(pairs, self.args.frequency, self.deviation))
+                    self.dump.flush()
+                try:
+                    frame = fsk_iq(pairs)
+                except ValueError as exc:
+                    self.gate.dropped += 1
+                    if self.args.fsk_debug:
+                        log(f"FSK burst dropped: {exc}")
+                    frame = None
+                if frame is not None:
+                    if self.iq_dump is not None:
+                        self.iq_dump.write(frame)
+                        self.iq_dump.flush()
+                    self.child.stdin.write(frame)
+                    self.child.stdin.flush()
+                    self.count += 1
+                    if self.args.fsk_debug:
+                        log(f"FSK burst #{self.count}: {len(pairs)} pairs, peak {peak:.1f} dBm")
+        if self.args.fsk_debug and time.monotonic() - self.last_stats >= 10:
+            log(f"FSK stats: {self.count} bursts, {self.gate.dropped} discarded, "
+                f"{self.missed} GPIO sequence gaps; interval peak {self.max_rssi:.1f} dBm")
+            self.last_stats = time.monotonic()
+            self.max_rssi = -150.0
+        time.sleep(0.0005)
+    def close(self):
+        if self.args.fsk_debug:
+            extra = f", {self.slot_discarded} slot-boundary drops" if self.slot_discarded else ""
+            log(f"FSK totals: {self.count} bursts, {self.gate.dropped} discarded, "
+                f"{self.missed} GPIO sequence gaps{extra}")
+        try:
+            if self.child is not None:
+                stop_decoder(self.child)
+                self.child = None
+        finally:
+            if self.dump is not None:
+                self.dump.close()
+            if self.iq_dump is not None:
+                self.iq_dump.close()
+
+
+def receive_fsk_pulses(radio, args, stopped):
+    request = radio.pins.request
+    capture = FskCapture(args)
+    try:
+        radio.setup(capture.config, args.frequency)
+        discard_pending_edges(request)
+        capture.open()
+        capture.describe()
+        while not stopped():
+            capture.step(radio, request)
+    finally:
+        capture.close()
+
+
+def slot_end_time(dwell, now):
+    # Slight jitter avoids locking onto periodic sensors that happen to have
+    # intervals commensurate with an exact OOK/FSK switching cycle.
+    return now + dwell * random.uniform(0.9, 1.1)
+
+
+def receive_mixed(radio, args, stopped):
+    request = radio.pins.request
+    ook_args, fsk_args = copy(args), copy(args)
+    ook_args.mode, fsk_args.mode = "ook", "fsk-pulse"
+    ook = OokCapture(ook_args)
+    fsk = FskCapture(fsk_args)
+    slots = ((ook, OOK, args.ook_dwell), (fsk, fsk.config, args.fsk_dwell))
+    log(f"Mixed mode: alternating OOK ({args.ook_dwell:g}s) and "
+        f"2-FSK ({args.fsk_dwell:g}s), with small timing jitter. "
+        "One radio; packets can be missed during the other mode.")
+    try:
+        ook.open()
+        fsk.open()
+        radio.setup(OOK, args.frequency)
+        fsk.describe()
+        index = 0
+        while not stopped():
+            capture, config, dwell = slots[index]
+            if args.mixed_debug:
+                log(f"Mixed slot: {'OOK' if index == 0 else 'FSK'}")
+            discard_pending_edges(request)
+            capture.reset()
+            deadline = slot_end_time(dwell, time.monotonic())
+            # Extend a slot slightly to finish a burst already in progress.
+            while not stopped():
+                now = time.monotonic()
+                if now >= deadline and (not capture.busy() or now >= deadline + 0.150):
+                    break
+                capture.step(radio, request)
+            if stopped():
+                break
+            capture.reset()
+            index = 1 - index
+            radio.apply(slots[index][1], args.frequency)
+    finally:
+        try:
+            ook.close()
+        finally:
+            fsk.close()
+
+
+def packet_bits(payload):
+    data = bytes.fromhex("aaaaaaaaaaaa2dd4") + payload
+    return "{" + str(len(data) * 8) + "}" + data.hex()
+
+
+def rssi_dbm(raw):
+    return (raw if raw < 128 else raw - 256) / 2 - 74
+
+
+def decode_wh31l(payload):
+    cmd = [*base_rtl(), "-R", "190", "-F", "json", "-M", "protocol",
+           "-y", packet_bits(payload)]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    for line in result.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("model") == "FineOffset-WH31L":
+            yield event
+
+
+def show_fsk(event, args, rssi):
+    event["time"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    if "protocol" not in args.meta:
+        event.pop("protocol", None)
+    event["rssi_dBm"] = rssi
+    if args.output == ["json"]:
+        print(json.dumps(event, separators=(",", ":")), flush=True)
+    else:
+        print("_" * 70)
+        for key, value in event.items():
+            print(f"{key:16}: {value}")
+        sys.stdout.flush()
+
+
+def receive_fsk(radio, args, stopped):
+    radio.setup(FSK, args.frequency)
+    log(f"Listening: FSK {args.frequency / 1e6:g} MHz, FineOffset-WH31L only (Ctrl+C to stop)")
+    while not stopped():
+        count = radio.status(0x3B)
+        if count & 0x80:
+            radio.restart()
+        elif (count & 0x7F) >= 11:
+            frame = bytes(radio.spi.xfer2([0xFF] + [0] * 11)[1:])
+            radio.restart()
+            payload = frame[:9]
+            if payload[0] == 0x57:
+                for event in decode_wh31l(payload):
+                    show_fsk(event, args, rssi_dbm(frame[9]))
+        elif radio.state() == 1:
+            radio.restart()
+        time.sleep(0.05)
+
+
+def rssi_report(samples, frequency):
+    return {
+        "time": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "frequency_Hz": frequency,
+        "rssi_median_dBm": statistics.median(samples),
+        "rssi_peak_dBm": max(samples),
+        "sample_count": len(samples),
+    }
+
+
+def receive_rssi(radio, args, stopped):
+    radio.setup(RSSI, args.frequency)
+    log(f"Listening: RSSI activity at {args.frequency / 1e6:g} MHz (~271 kHz channel, no decoding)")
+    samples = []
+    boundary = time.monotonic() + 1
+    def report():
+        if not samples:
+            return
+        event = rssi_report(samples, args.frequency)
+        if args.output == ["json"]:
+            print(json.dumps(event, separators=(",", ":")), flush=True)
+        else:
+            print(f"{event['time']}  {event['frequency_Hz'] / 1e6:g} MHz  "
+                  f"median {event['rssi_median_dBm']:.1f} dBm  "
+                  f"peak {event['rssi_peak_dBm']:.1f} dBm  "
+                  f"({event['sample_count']} samples)", flush=True)
+        samples.clear()
+    while not stopped():
+        if radio.state() == 0x0D:
+            samples.append(rssi_dbm(radio.status(0x34)))
+        else:
+            radio.restart()
+            time.sleep(0.01)
+        now = time.monotonic()
+        if now >= boundary:
+            report()
+            boundary = now + 1
+        time.sleep(0.002)
+    report()
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="CC1101 receive-only CLI for Cardputer Zero (experimental)")
+    p.add_argument("-V", "--version", action="version", version=f"rtl433-cc1101 {VERSION}")
+    p.add_argument("--mode", choices=["ook", "fsk", "fsk-pulse", "mixed", "rssi"], default="ook",
+                   help="OOK (default), WH31L FIFO FSK, generic FSK bursts, time-shared mixed OOK/FSK, or RF activity monitor")
+    p.add_argument("--fsk", dest="mode", action="store_const", const="fsk",
+                   help="alias for --mode fsk")
+    p.add_argument("--fsk-pulse", dest="mode", action="store_const", const="fsk-pulse",
+                   help="experimental generic FSK pulse stream to rtl_433")
+    p.add_argument("--mixed", dest="mode", action="store_const", const="mixed",
+                   help="alternate between OOK and generic FSK reception")
+    p.add_argument("--ook-dwell", type=float, default=None, help="mixed OOK slot seconds (default 4)")
+    p.add_argument("--fsk-dwell", type=float, default=None, help="mixed FSK slot seconds (default 4)")
+    p.add_argument("--mixed-debug", action="store_true", help="report mixed mode switches")
+    p.add_argument("--fsk-threshold", type=float, default=None,
+                   help="FSK pulse RSSI gate in dBm (default -85)")
+    p.add_argument("--fsk-rate", type=float, default=None,
+                   help="FSK modem data rate in bits/sec (default ~17260)")
+    p.add_argument("--fsk-bandwidth", type=float, default=None,
+                   help="FSK channel filter bandwidth in Hz (default ~270833)")
+    p.add_argument("--fsk-deviation", type=float, default=None,
+                   help="FSK frequency deviation in Hz (default ~41260)")
+    p.add_argument("--invert-fsk", action="store_true", help="invert generic FSK symbol polarity")
+    p.add_argument("--fsk-debug", action="store_true", help="show generic FSK burst and loss diagnostics")
+    p.add_argument("--pulse-file", help="save generic FSK pulse blocks for diagnostic inspection (no overwrite)")
+    p.add_argument("--iq-file", help="save reconstructed generic FSK CU8 data for replay (no overwrite)")
+    p.add_argument("--no-auto-pins", action="store_true", help="require GPIO14/15 to be configured manually")
+    p.add_argument("--rssi", dest="mode", action="store_const", const="rssi",
+                   help="alias for --mode rssi (no protocol decoding)")
+    p.add_argument("-f", "--frequency", type=parse_frequency, action="append",
+                   help="single receive frequency, e.g. 868.3M (default 433.92M)")
+    p.add_argument("-R", dest="protocol", action="append", type=int, default=[],
+                   help="rtl_433 protocol number, repeatable (WH31L FIFO FSK: 190 only)")
+    p.add_argument("-F", dest="output", action="append", default=[],
+                   help="output format, e.g. kv or json (default kv)")
+    p.add_argument("-M", dest="meta", action="append", default=[],
+                   help="metadata, e.g. protocol or time:iso (pulse modes); protocol (WH31L FSK)")
+    p.add_argument("-X", dest="flex", action="append", default=[],
+                   help="rtl_433 flex decoder specification (pulse modes)")
+    p.add_argument("-A", dest="analyze", action="store_true", help="pulse analyzer (OOK; FSK pulse behavior depends on rtl_433 version)")
+    p.add_argument("-T", dest="duration", type=float, default=None, help="stop after seconds")
+    p.add_argument("--gap-us", type=int, default=10_000, help="OOK burst gap in microseconds")
+    a = p.parse_args(argv)
+    if a.frequency and len(a.frequency) > 1:
+        p.error("Only one frequency at a time; hopping is not implemented")
+    a.frequency = a.frequency[0] if a.frequency else DEFAULT_FREQ
+    if not 1000 <= a.gap_us <= 100_000:
+        p.error("--gap-us must be between 1000 and 100000")
+    if a.duration is not None and not (math.isfinite(a.duration) and a.duration > 0):
+        p.error("-T must be positive")
+    extra_fsk = (a.fsk_threshold, a.fsk_rate, a.fsk_bandwidth, a.fsk_deviation, a.pulse_file, a.iq_file)
+    if a.mode not in ("fsk-pulse", "mixed") and (any(v is not None for v in extra_fsk) or a.invert_fsk or a.fsk_debug):
+        p.error("Generic FSK tuning and diagnostics require --fsk-pulse or --mixed")
+    if a.mode in ("fsk-pulse", "mixed"):
+        a.fsk_threshold = -85.0 if a.fsk_threshold is None else a.fsk_threshold
+        for name, val, lo, hi in (
+            ("--fsk-threshold", a.fsk_threshold, -115, -30),
+            ("--fsk-rate", a.fsk_rate, 600, 100000),
+            ("--fsk-bandwidth", a.fsk_bandwidth, 58000, 813000),
+            ("--fsk-deviation", a.fsk_deviation, 1500, 380000),
+        ):
+            if val is not None and not (math.isfinite(val) and lo <= val <= hi):
+                p.error(f"{name} must be between {lo} and {hi}")
+    if a.mode == "mixed":
+        a.ook_dwell = 4.0 if a.ook_dwell is None else a.ook_dwell
+        a.fsk_dwell = 4.0 if a.fsk_dwell is None else a.fsk_dwell
+        if not (0.5 <= a.ook_dwell <= 300 and 0.5 <= a.fsk_dwell <= 300):
+            p.error("mixed dwell times must be between 0.5 and 300 seconds")
+        if a.output not in ([], ["kv"], ["json"]):
+            p.error("mixed mode supports one stdout format: kv or json")
+    elif a.ook_dwell is not None or a.fsk_dwell is not None or a.mixed_debug:
+        p.error("dwell options and --mixed-debug require --mixed")
+    if a.mode == "rssi":
+        if a.protocol or a.meta or a.analyze or a.flex or a.output not in ([], ["kv"], ["json"]):
+            p.error("RSSI monitor supports -f, -T and -F kv/json, but not decoder or metadata options")
+    elif a.mode == "fsk":
+        if a.analyze or a.flex or any(r != 190 for r in a.protocol):
+            p.error("FSK currently supports only WH31L (protocol 190), not -A or -X")
+        if a.output not in ([], ["kv"], ["json"]):
+            p.error("FSK currently supports only one output: kv or json")
+        if any(m not in ("protocol", "level") for m in a.meta):
+            p.error("FSK supports -M protocol and -M level (RSSI included by default)")
+    elif any(m.split(":")[0] in ("level", "noise") for m in a.meta):
+        p.error("Pulse-only input has no calibrated rtl_433 level or noise metadata; use --fsk-debug for generic FSK gate RSSI")
+    return a
+
+
+def main():
+    args = parse_args()
+    if not shutil.which("pinctrl"):
+        log("This build requires Raspberry Pi's pinctrl utility.")
+        return 1
+    if args.mode != "rssi" and (not shutil.which("rtl_433") or not shutil.which("stdbuf")):
+        log("Install rtl-433 and coreutils first.")
+        return 1
+    stop = False
+    deadline = time.monotonic() + args.duration if args.duration is not None else None
+    def handle_signal(_signum, _frame):
+        nonlocal stop
+        stop = True
+    def stopped():
+        return stop or (deadline is not None and time.monotonic() >= deadline)
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    if os.geteuid() != 0:
+        log("Run with sudo on the Cardputer Zero (see README for pin setup).")
+        return 1
+    # The board-specific RF switch / UART pins are prepared after locking.
+    import fcntl
+    radio = None
+    pins = PinSetup()
+    lock = None
+    result = 0
+    try:
+        lock = open("/run/rtl433-cc1101.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another rtl_433_cc1101 instance is already running")
+        pins.prepare(automatic=not args.no_auto_pins)
+        pins.reserve(args.mode in ("ook", "fsk-pulse", "mixed"))
+        radio = Radio(pins)
+        {"ook": receive_ook, "fsk": receive_fsk, "fsk-pulse": receive_fsk_pulses, "mixed": receive_mixed, "rssi": receive_rssi}[args.mode](radio, args, stopped)
+    except (OSError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
+        log(f"Error: {exc}")
+        result = 1
+    finally:
+        if radio is not None:
+            try:
+                radio.close()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                log(f"Warning: radio cleanup failed: {exc}")
+                result = 1
+        try:
+            pins.restore()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            log(f"Warning: pin restoration failed: {exc}")
+            result = 1
+        if lock:
+            lock.close()
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())
